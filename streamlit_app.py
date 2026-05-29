@@ -1,151 +1,156 @@
+import os
+import requests
+import openai
 import streamlit as st
-import pandas as pd
-import math
-from pathlib import Path
+from dotenv import load_dotenv
 
-# Set the title and favicon that appear in the Browser's tab bar.
-st.set_page_config(
-    page_title='GDP dashboard',
-    page_icon=':earth_americas:', # This is an emoji shortcode. Could be a URL too.
-)
+# Load environment variables from .env file
+load_dotenv()
 
-# -----------------------------------------------------------------------------
-# Declare some useful functions.
-
-@st.cache_data
-def get_gdp_data():
-    """Grab GDP data from a CSV file.
-
-    This uses caching to avoid having to read the file every time. If we were
-    reading from an HTTP endpoint instead of a file, it's a good idea to set
-    a maximum age to the cache with the TTL argument: @st.cache_data(ttl='1d')
-    """
-
-    # Instead of a CSV on disk, you could read from an HTTP endpoint here too.
-    DATA_FILENAME = Path(__file__).parent/'data/gdp_data.csv'
-    raw_gdp_df = pd.read_csv(DATA_FILENAME)
-
-    MIN_YEAR = 1960
-    MAX_YEAR = 2022
-
-    # The data above has columns like:
-    # - Country Name
-    # - Country Code
-    # - [Stuff I don't care about]
-    # - GDP for 1960
-    # - GDP for 1961
-    # - GDP for 1962
-    # - ...
-    # - GDP for 2022
-    #
-    # ...but I want this instead:
-    # - Country Name
-    # - Country Code
-    # - Year
-    # - GDP
-    #
-    # So let's pivot all those year-columns into two: Year and GDP
-    gdp_df = raw_gdp_df.melt(
-        ['Country Code'],
-        [str(x) for x in range(MIN_YEAR, MAX_YEAR + 1)],
-        'Year',
-        'GDP',
-    )
-
-    # Convert years from string to integers
-    gdp_df['Year'] = pd.to_numeric(gdp_df['Year'])
-
-    return gdp_df
-
-gdp_df = get_gdp_data()
-
-# -----------------------------------------------------------------------------
-# Draw the actual page
-
-# Set the title that appears at the top of the page.
-'''
-# :earth_americas: GDP dashboard
-
-Browse GDP data from the [World Bank Open Data](https://data.worldbank.org/) website. As you'll
-notice, the data only goes to 2022 right now, and datapoints for certain years are often missing.
-But it's otherwise a great (and did I mention _free_?) source of data.
-'''
-
-# Add some spacing
-''
-''
-
-min_value = gdp_df['Year'].min()
-max_value = gdp_df['Year'].max()
-
-from_year, to_year = st.slider(
-    'Which years are you interested in?',
-    min_value=min_value,
-    max_value=max_value,
-    value=[min_value, max_value])
-
-countries = gdp_df['Country Code'].unique()
-
-if not len(countries):
-    st.warning("Select at least one country")
-
-selected_countries = st.multiselect(
-    'Which countries would you like to view?',
-    countries,
-    ['DEU', 'FRA', 'GBR', 'BRA', 'MEX', 'JPN'])
-
-''
-''
-''
-
-# Filter the data
-filtered_gdp_df = gdp_df[
-    (gdp_df['Country Code'].isin(selected_countries))
-    & (gdp_df['Year'] <= to_year)
-    & (from_year <= gdp_df['Year'])
-]
-
-st.header('GDP over time', divider='gray')
-
-''
-
-st.line_chart(
-    filtered_gdp_df,
-    x='Year',
-    y='GDP',
-    color='Country Code',
-)
-
-''
-''
+# Configuration
+SEARCHAPI_API_KEY = os.getenv("SEARCHAPI_API_KEY")
+openai.api_key = os.getenv("OPENAI_API_KEY")
 
 
-first_year = gdp_df[gdp_df['Year'] == from_year]
-last_year = gdp_df[gdp_df['Year'] == to_year]
-
-st.header(f'GDP in {to_year}', divider='gray')
-
-''
-
-cols = st.columns(4)
-
-for i, country in enumerate(selected_countries):
-    col = cols[i % len(cols)]
-
-    with col:
-        first_gdp = first_year[first_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-        last_gdp = last_year[last_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-
-        if math.isnan(first_gdp):
-            growth = 'n/a'
-            delta_color = 'off'
+def get_youtube_transcript(video_id):
+    """Fetch transcript from SearchAPI.io"""
+    url = "https://www.searchapi.io/api/v1/search"
+    params = {
+        "engine": "youtube_transcripts",
+        "video_id": video_id,
+        "api_key": SEARCHAPI_API_KEY
+    }
+    
+    try:
+        response = requests.get(url, params=params)
+        response.raise_for_status()
+        data = response.json()
+        
+        if "transcripts" in data and data["transcripts"]:
+            return data["transcripts"]
         else:
-            growth = f'{last_gdp / first_gdp:,.2f}x'
-            delta_color = 'normal'
+            st.error("No transcripts found for this video.")
+            return None
+            
+    except requests.exceptions.RequestException as e:
+        st.error(f"Error fetching transcript: {e}")
+        return None
 
-        st.metric(
-            label=f'{country} GDP',
-            value=f'{last_gdp:,.0f}B',
-            delta=growth,
-            delta_color=delta_color
+
+def combine_transcript(transcripts):
+    """Combine transcript segments into a single text"""
+    full_text = ""
+    for segment in transcripts:
+        full_text += segment["text"] + " "
+    return full_text.strip()
+
+
+def summarize_transcript(transcript_text):
+    """Use GPT-4o to create bullet point summary"""
+    prompt = f"""You are an expert at summarizing video content. Please provide a comprehensive bullet point summary of the following video transcript. Include the main points, key takeaways, and important details. Format your response as clear, concise bullet points.
+
+Video Transcript:
+{transcript_text}
+
+Bullet Point Summary:"""
+    
+    try:
+        completion = openai.ChatCompletion.create(
+            model="gpt-4o",
+            messages=[
+                {"role": "user", "content": prompt}
+            ]
         )
+        return completion.choices[0].message.content
+    except openai.error.OpenAIError as e:
+        st.error(f"Error calling OpenAI API: {e}")
+        return None
+
+
+def validate_video_id(video_id):
+    """Validate YouTube video ID format (11 characters)"""
+    if len(video_id) != 11:
+        return False
+    # YouTube video IDs can contain letters, numbers, - and _
+    import re
+    return bool(re.match(r'^[A-Za-z0-9_-]{11}$', video_id))
+
+
+def main():
+    # Page configuration
+    st.set_page_config(
+        page_title="YouTube Video Summarizer",
+        page_icon="🎬",
+        layout="centered"
+    )
+    
+    # Title and subheader
+    st.title("🎬 YouTube Video Summarizer")
+    st.subheader("Get AI-powered bullet point summaries of any YouTube video")
+    
+    # Sidebar with instructions
+    with st.sidebar:
+        st.header("How to use")
+        st.markdown("""
+        1. Find a YouTube video you want to summarize
+        2. Copy the video ID from the URL:
+           - From `youtube.com/watch?v=VIDEO_ID`
+           - Or from `youtu.be/VIDEO_ID`
+        3. Paste the video ID below
+        4. Click **Summarize Video**
+        
+        **Note:** Video ID must be exactly 11 characters.
+        """)
+    
+    # Input section
+    video_id = st.text_input(
+        "Enter YouTube Video ID",
+        placeholder="e.g., dQw4w9WgXcQ",
+        help="The video ID is the 11-character code at the end of a YouTube URL"
+    )
+    
+    # Button to trigger summarization
+    if st.button("Summarize Video", type="primary"):
+        # Validate input
+        if not video_id:
+            st.warning("Please enter a YouTube video ID.")
+        elif not validate_video_id(video_id):
+            st.error(f"Invalid video ID format. YouTube video IDs must be exactly 11 characters. Your input has {len(video_id)} characters.")
+        else:
+            # Step 1: Fetch transcript
+            with st.spinner("📡 Fetching transcript from YouTube..."):
+                transcripts = get_youtube_transcript(video_id)
+            
+            if transcripts:
+                st.success(f"✅ Successfully fetched {len(transcripts)} transcript segments!")
+                
+                # Step 2: Combine transcript
+                with st.spinner("📝 Combining transcript segments..."):
+                    full_transcript = combine_transcript(transcripts)
+                st.info(f"📄 Combined transcript: {len(full_transcript)} characters")
+                
+                # Step 3: Summarize with GPT-4o
+                with st.spinner("🤖 Generating summary with GPT-4o..."):
+                    summary = summarize_transcript(full_transcript)
+                
+                if summary:
+                    st.success("✅ Summary generated successfully!")
+                    
+                    # Display the summary
+                    st.markdown("---")
+                    st.markdown("### 📋 Bullet Point Summary:")
+                    st.markdown(summary)
+                    
+                    # Option to copy summary
+                    st.download_button(
+                        label="📥 Download Summary",
+                        data=summary,
+                        file_name=f"youtube_summary_{video_id}.txt",
+                        mime="text/plain"
+                    )
+    else:
+        st.info("👆 Enter a YouTube video ID and click 'Summarize Video' to get started.")
+
+
+if __name__ == "__main__":
+    main()
