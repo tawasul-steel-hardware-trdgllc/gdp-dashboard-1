@@ -8,8 +8,16 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # Configuration
-SEARCHAPI_API_KEY = os.getenv("SEARCHAPI_API_KEY")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+def get_config():
+    """Load API keys from environment variables or Streamlit secrets."""
+    searchapi_key = os.getenv("SEARCHAPI_API_KEY")
+    openai_key = os.getenv("OPENAI_API_KEY")
+    if hasattr(st, "secrets"):
+        searchapi_key = searchapi_key or st.secrets.get("SEARCHAPI_API_KEY")
+        openai_key = openai_key or st.secrets.get("OPENAI_API_KEY")
+    return searchapi_key, openai_key
+
+SEARCHAPI_API_KEY, OPENAI_API_KEY = get_config()
 openai.api_key = OPENAI_API_KEY
 
 
