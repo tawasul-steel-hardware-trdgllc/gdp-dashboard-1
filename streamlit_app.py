@@ -9,11 +9,16 @@ load_dotenv()
 
 # Configuration
 SEARCHAPI_API_KEY = os.getenv("SEARCHAPI_API_KEY")
-openai.api_key = os.getenv("OPENAI_API_KEY")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+openai.api_key = OPENAI_API_KEY
 
 
 def get_youtube_transcript(video_id):
     """Fetch transcript from SearchAPI.io"""
+    if not SEARCHAPI_API_KEY:
+        st.error("SEARCHAPI_API_KEY is not configured. Add it to your deployment environment or .env file.")
+        return None
+
     url = "https://www.searchapi.io/api/v1/search"
     params = {
         "engine": "youtube_transcripts",
@@ -108,6 +113,11 @@ def main():
         placeholder="e.g., dQw4w9WgXcQ",
         help="The video ID is the 11-character code at the end of a YouTube URL"
     )
+
+    if not SEARCHAPI_API_KEY:
+        st.warning("Missing SearchAPI.io API key. Set SEARCHAPI_API_KEY in your deployment environment.")
+    if not OPENAI_API_KEY:
+        st.warning("Missing OpenAI API key. Set OPENAI_API_KEY in your deployment environment.")
     
     # Button to trigger summarization
     if st.button("Summarize Video", type="primary"):
