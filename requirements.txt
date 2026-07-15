@@ -1,5 +1,8 @@
 streamlit
-openai==0.28.0
+openai
 requests
 python-dotenv
-pandas
+newsapi-python
+sendgrid
+schedule
+youtube-transcript-api
