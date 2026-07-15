@@ -1,173 +1,224 @@
 import os
-import requests
-import openai
+import re
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
 import streamlit as st
 from dotenv import load_dotenv
-
-# Load environment variables from .env file
-load_dotenv()
-
-# Configuration
-def get_config():
-    """Load API keys from environment variables or Streamlit secrets."""
-    searchapi_key = os.getenv("SEARCHAPI_API_KEY")
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if hasattr(st, "secrets"):
-        searchapi_key = searchapi_key or st.secrets.get("SEARCHAPI_API_KEY")
-        openai_key = openai_key or st.secrets.get("OPENAI_API_KEY")
-    return searchapi_key, openai_key
-
-SEARCHAPI_API_KEY, OPENAI_API_KEY = get_config()
-openai.api_key = OPENAI_API_KEY
+from openai import OpenAI
+from requests import Session
+from streamlit.errors import StreamlitSecretNotFoundError
+from youtube_transcript_api import (
+    NoTranscriptFound,
+    TranscriptsDisabled,
+    YouTubeTranscriptApi,
+)
 
 
-def get_youtube_transcript(video_id):
-    """Fetch transcript from SearchAPI.io"""
-    if not SEARCHAPI_API_KEY:
-        st.error("SEARCHAPI_API_KEY is not configured. Add it to your deployment environment or .env file.")
-        return None
+load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
 
-    url = "https://www.searchapi.io/api/v1/search"
-    params = {
-        "engine": "youtube_transcripts",
-        "video_id": video_id,
-        "api_key": SEARCHAPI_API_KEY
-    }
-    
+
+SUMMARY_MODEL = "gpt-4o-mini"
+
+
+def get_config_value(key):
+    """Read config from Streamlit Secrets first, then local .env/environment."""
     try:
-        response = requests.get(url, params=params)
-        response.raise_for_status()
-        data = response.json()
-        
-        if "transcripts" in data and data["transcripts"]:
-            return data["transcripts"]
-        else:
-            st.error("No transcripts found for this video.")
-            return None
-            
-    except requests.exceptions.RequestException as e:
-        st.error(f"Error fetching transcript: {e}")
+        if key in st.secrets:
+            return st.secrets[key]
+    except StreamlitSecretNotFoundError:
+        pass
+
+    return os.getenv(key)
+
+
+def get_openai_client():
+    api_key = get_config_value("OPENAI_API_KEY")
+
+    if not api_key:
+        st.error("OPENAI_API_KEY is missing. Add it to .env locally or Streamlit Secrets when deployed.")
         return None
 
-
-def combine_transcript(transcripts):
-    """Combine transcript segments into a single text"""
-    full_text = ""
-    for segment in transcripts:
-        full_text += segment["text"] + " "
-    return full_text.strip()
+    return OpenAI(api_key=api_key)
 
 
-def summarize_transcript(transcript_text):
-    """Use GPT-4o to create bullet point summary"""
-    prompt = f"""You are an expert at summarizing video content. Please provide a comprehensive bullet point summary of the following video transcript. Include the main points, key takeaways, and important details. Format your response as clear, concise bullet points.
+def create_youtube_transcript_api():
+    """Create YouTubeTranscriptApi with optional ScraperAPI proxy settings."""
+    http_proxy = get_config_value("YOUTUBE_PROXY_HTTP")
+    https_proxy = get_config_value("YOUTUBE_PROXY_HTTPS")
+    verify_ssl = str(get_config_value("YOUTUBE_VERIFY_SSL") or "true").lower() != "false"
+
+    http_client = Session()
+    http_client.verify = verify_ssl
+
+    proxies = {}
+    if http_proxy:
+        proxies["http"] = http_proxy
+    if https_proxy:
+        proxies["https"] = https_proxy
+
+    if proxies:
+        http_client.proxies.update(proxies)
+
+    return YouTubeTranscriptApi(http_client=http_client)
+
+
+def extract_video_id(value):
+    """Accept either a YouTube URL or a raw 11-character video ID."""
+    value = value.strip()
+
+    if validate_video_id(value):
+        return value
+
+    parsed_url = urlparse(value)
+
+    if parsed_url.hostname in {"youtu.be", "www.youtu.be"}:
+        video_id = parsed_url.path.lstrip("/").split("/")[0]
+        return video_id if validate_video_id(video_id) else None
+
+    if parsed_url.hostname in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
+        if parsed_url.path == "/watch":
+            video_id = parse_qs(parsed_url.query).get("v", [None])[0]
+            return video_id if video_id and validate_video_id(video_id) else None
+
+        if parsed_url.path.startswith("/embed/"):
+            video_id = parsed_url.path.split("/embed/")[1].split("/")[0]
+            return video_id if validate_video_id(video_id) else None
+
+        if parsed_url.path.startswith("/shorts/"):
+            video_id = parsed_url.path.split("/shorts/")[1].split("/")[0]
+            return video_id if validate_video_id(video_id) else None
+
+    match = re.search(r"(?:v=|youtu\.be/|embed/|shorts/)([A-Za-z0-9_-]{11})", value)
+    return match.group(1) if match else None
+
+
+def validate_video_id(video_id):
+    """Validate YouTube video ID format."""
+    return bool(re.match(r"^[A-Za-z0-9_-]{11}$", video_id or ""))
+
+
+def get_youtube_transcript(video_id, language):
+    """Fetch transcript directly from YouTube using optional proxy settings."""
+    languages = [language, "en"] if language != "en" else ["en"]
+
+    try:
+        transcript = create_youtube_transcript_api().fetch(video_id, languages=languages)
+    except TypeError:
+        transcript = YouTubeTranscriptApi.get_transcript(video_id, languages=languages)
+
+    transcript_parts = []
+    for item in transcript:
+        if isinstance(item, dict):
+            text = item.get("text")
+        else:
+            text = getattr(item, "text", None)
+
+        if text:
+            transcript_parts.append(text)
+
+    return " ".join(transcript_parts).strip()
+
+
+def summarize_transcript(client, transcript_text):
+    """Use OpenAI to create a bullet point summary."""
+    prompt = f"""You are an expert at summarizing video content.
+
+Create a comprehensive bullet point summary of the following YouTube video transcript.
+Include the main points, key takeaways, and important details.
+Write clearly for a beginner.
 
 Video Transcript:
 {transcript_text}
 
 Bullet Point Summary:"""
-    
-    try:
-        completion = openai.ChatCompletion.create(
-            model="gpt-4o",
-            messages=[
-                {"role": "user", "content": prompt}
-            ]
-        )
-        return completion.choices[0].message.content
-    except openai.error.OpenAIError as e:
-        st.error(f"Error calling OpenAI API: {e}")
-        return None
 
+    response = client.chat.completions.create(
+        model=SUMMARY_MODEL,
+        messages=[
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.2,
+    )
 
-def validate_video_id(video_id):
-    """Validate YouTube video ID format (11 characters)"""
-    if len(video_id) != 11:
-        return False
-    # YouTube video IDs can contain letters, numbers, - and _
-    import re
-    return bool(re.match(r'^[A-Za-z0-9_-]{11}$', video_id))
+    return response.choices[0].message.content
 
 
 def main():
-    # Page configuration
     st.set_page_config(
         page_title="YouTube Video Summarizer",
-        page_icon="🎬",
-        layout="centered"
-    )
-    
-    # Title and subheader
-    st.title("🎬 YouTube Video Summarizer")
-    st.subheader("Get AI-powered bullet point summaries of any YouTube video")
-    
-    # Sidebar with instructions
-    with st.sidebar:
-        st.header("How to use")
-        st.markdown("""
-        1. Find a YouTube video you want to summarize
-        2. Copy the video ID from the URL:
-           - From `youtube.com/watch?v=VIDEO_ID`
-           - Or from `youtu.be/VIDEO_ID`
-        3. Paste the video ID below
-        4. Click **Summarize Video**
-        
-        **Note:** Video ID must be exactly 11 characters.
-        """)
-    
-    # Input section
-    video_id = st.text_input(
-        "Enter YouTube Video ID",
-        placeholder="e.g., dQw4w9WgXcQ",
-        help="The video ID is the 11-character code at the end of a YouTube URL"
+        page_icon="YT",
+        layout="centered",
     )
 
-    if not SEARCHAPI_API_KEY:
-        st.warning("Missing SearchAPI.io API key. Set SEARCHAPI_API_KEY in your deployment environment.")
-    if not OPENAI_API_KEY:
-        st.warning("Missing OpenAI API key. Set OPENAI_API_KEY in your deployment environment.")
-    
-    # Button to trigger summarization
+    st.title("YouTube Video Summarizer")
+    st.subheader("Generate an AI bullet point summary from a YouTube transcript")
+
+    with st.sidebar:
+        st.header("Settings")
+        language = st.text_input("Transcript language", value="en")
+        st.markdown("Paste a full YouTube URL or an 11-character video ID.")
+
+        with st.expander("Proxy status"):
+            st.write("YOUTUBE_PROXY_HTTP set:", bool(get_config_value("YOUTUBE_PROXY_HTTP")))
+            st.write("YOUTUBE_PROXY_HTTPS set:", bool(get_config_value("YOUTUBE_PROXY_HTTPS")))
+            st.write("YOUTUBE_VERIFY_SSL:", get_config_value("YOUTUBE_VERIFY_SSL") or "true")
+
+    client = get_openai_client()
+    if client is None:
+        st.stop()
+
+    youtube_input = st.text_input(
+        "YouTube URL or Video ID",
+        placeholder="https://www.youtube.com/watch?v=...",
+    )
+
     if st.button("Summarize Video", type="primary"):
-        # Validate input
+        if not youtube_input.strip():
+            st.warning("Please enter a YouTube URL or video ID.")
+            st.stop()
+
+        video_id = extract_video_id(youtube_input)
+
         if not video_id:
-            st.warning("Please enter a YouTube video ID.")
-        elif not validate_video_id(video_id):
-            st.error(f"Invalid video ID format. YouTube video IDs must be exactly 11 characters. Your input has {len(video_id)} characters.")
-        else:
-            # Step 1: Fetch transcript
-            with st.spinner("📡 Fetching transcript from YouTube..."):
-                transcripts = get_youtube_transcript(video_id)
-            
-            if transcripts:
-                st.success(f"✅ Successfully fetched {len(transcripts)} transcript segments!")
-                
-                # Step 2: Combine transcript
-                with st.spinner("📝 Combining transcript segments..."):
-                    full_transcript = combine_transcript(transcripts)
-                st.info(f"📄 Combined transcript: {len(full_transcript)} characters")
-                
-                # Step 3: Summarize with GPT-4o
-                with st.spinner("🤖 Generating summary with GPT-4o..."):
-                    summary = summarize_transcript(full_transcript)
-                
-                if summary:
-                    st.success("✅ Summary generated successfully!")
-                    
-                    # Display the summary
-                    st.markdown("---")
-                    st.markdown("### 📋 Bullet Point Summary:")
-                    st.markdown(summary)
-                    
-                    # Option to copy summary
-                    st.download_button(
-                        label="📥 Download Summary",
-                        data=summary,
-                        file_name=f"youtube_summary_{video_id}.txt",
-                        mime="text/plain"
-                    )
+            st.error("Invalid YouTube URL or video ID.")
+            st.stop()
+
+        try:
+            with st.spinner("Fetching transcript from YouTube..."):
+                transcript_text = get_youtube_transcript(video_id, language)
+
+            if not transcript_text:
+                st.error("Transcript was empty or could not be read.")
+                st.stop()
+
+            st.success(f"Transcript loaded: {len(transcript_text)} characters")
+
+            with st.expander("Preview transcript"):
+                st.write(transcript_text[:4000])
+
+            with st.spinner("Generating summary..."):
+                summary = summarize_transcript(client, transcript_text)
+
+            st.markdown("---")
+            st.subheader("Bullet Point Summary")
+            st.markdown(summary)
+
+            st.download_button(
+                label="Download Summary",
+                data=summary,
+                file_name=f"youtube_summary_{video_id}.txt",
+                mime="text/plain",
+            )
+
+        except TranscriptsDisabled:
+            st.error("Transcripts are disabled for this video.")
+        except NoTranscriptFound:
+            st.error("No transcript was found for this video in the selected language.")
+        except Exception as exc:
+            st.error(f"Could not load this video: {exc}")
     else:
-        st.info("👆 Enter a YouTube video ID and click 'Summarize Video' to get started.")
+        st.info("Enter a YouTube URL or video ID and click Summarize Video.")
 
 
 if __name__ == "__main__":
